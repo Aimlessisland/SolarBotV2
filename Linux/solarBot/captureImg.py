@@ -10,7 +10,7 @@ REAR_SOURCE  = "/dev/cam_rear"
 FRONT_DIR = "imgForward"
 REAR_DIR  = "imgRear"
 
-# Desired resolution (set rear to 1280x720 to save USB bandwidth while both run)
+# Keep exact resolutions you want
 FRONT_WIDTH, FRONT_HEIGHT = 1920, 1080
 REAR_WIDTH, REAR_HEIGHT   = 1280, 720
 
@@ -83,7 +83,7 @@ def grab_loop():
 
 
 def init_camera():
-    """Initializes /dev/cam_front (required) and /dev/cam_rear (optional background)."""
+    """Initializes /dev/cam_front (1080p) and /dev/cam_rear (720p) simultaneously."""
     global cap, rear_cap, latest_frame, latest_rear_frame, cam_ready, rear_ready
     if cam_ready and cap is not None and cap.isOpened():
         return True
@@ -96,16 +96,22 @@ def init_camera():
     rear_cap = _configure_v4l2(REAR_SOURCE, REAR_WIDTH, REAR_HEIGHT)
     rear_ready = (rear_cap is not None)
 
-    for _ in range(5):
+    # Flush initial frames and make sure BOTH cameras deliver a real frame before starting
+    for _ in range(10):
         ret_f, f_img = cap.read()
-        if ret_f:
+        if ret_f and f_img is not None:
             with frame_lock:
                 latest_frame = f_img
+
         if rear_ready:
             ret_r, r_img = rear_cap.read()
-            if ret_r:
+            if ret_r and r_img is not None:
                 with frame_lock:
                     latest_rear_frame = r_img
+
+        if latest_frame is not None and (not rear_ready or latest_rear_frame is not None):
+            break
+        time.sleep(0.05)
 
     cam_ready = True
     threading.Thread(target=grab_loop, daemon=True).start()
@@ -121,11 +127,15 @@ def capture_image():
     if not init_camera():
         return None
 
-    existing_files = glob.glob(os.path.join(FRONT_DIR, "front_*.jpg"))
-    next_index = len(existing_files) + 1
+    # Ensure imgRear directory exists once rear_ready is True after init_camera()
+    if rear_ready:
+        os.makedirs(REAR_DIR, exist_ok=True)
 
-    front_path = os.path.join(FRONT_DIR, f"front_{next_index:04d}.jpg")
-    rear_path  = os.path.join(REAR_DIR,  f"rear_{next_index:04d}.jpg")
+    front_files = glob.glob(os.path.join(FRONT_DIR, "front_*.jpg"))
+    rear_files  = glob.glob(os.path.join(REAR_DIR, "rear_*.jpg"))
+
+    front_path = os.path.join(FRONT_DIR, f"front_{len(front_files) + 1:04d}.jpg")
+    rear_path  = os.path.join(REAR_DIR,  f"rear_{len(rear_files) + 1:04d}.jpg")
 
     with frame_lock:
         f_copy = None if latest_frame is None else latest_frame.copy()
@@ -137,7 +147,7 @@ def capture_image():
             cv2.imwrite(rear_path, r_copy)
             print(f"Saved pair: {front_path} + {rear_path}")
         else:
-            print(f"Saved front frame: {front_path}")
+            print(f"Saved front frame (rear read returned empty): {front_path}")
         return front_path
     else:
         print("Error: No frame available in buffer.")
