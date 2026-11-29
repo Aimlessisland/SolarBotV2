@@ -86,25 +86,33 @@ def init_camera():
 
 
 def _snap_rear_once():
-    """Opens /dev/cam_rear briefly, grabs 1 frame, and closes it so USB bandwidth never clashes."""
+    """Briefly frees the shared USB hub from front cam, snaps rear cam, then restores front cam."""
+    global cap, cam_ready
     if not os.path.exists(REAR_SOURCE):
         return None
 
-    r_cap = cv2.VideoCapture(REAR_SOURCE, cv2.CAP_V4L2)
-    if not r_cap.isOpened():
-        return None
+    # 1. Pause & release front camera so the shared USB 2.0 hub is free
+    cam_ready = False
+    time.sleep(0.03)
+    if cap is not None:
+        cap.release()
+        cap = None
 
-    r_cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    r_cap.set(cv2.CAP_PROP_FRAME_WIDTH, REAR_WIDTH)
-    r_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, REAR_HEIGHT)
-
+    # 2. Open rear camera, grab frame, and close it
     rear_frame = None
-    for _ in range(4):
-        ret, frm = r_cap.read()
-        if ret and frm is not None:
-            rear_frame = frm
+    r_cap = cv2.VideoCapture(REAR_SOURCE, cv2.CAP_V4L2)
+    if r_cap.isOpened():
+        r_cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        r_cap.set(cv2.CAP_PROP_FRAME_WIDTH, REAR_WIDTH)
+        r_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, REAR_HEIGHT)
+        for _ in range(4):
+            ret, frm = r_cap.read()
+            if ret and frm is not None:
+                rear_frame = frm
+        r_cap.release()
 
-    r_cap.release()
+    # 3. Reopen front camera immediately
+    init_camera()
     return rear_frame
 
 
