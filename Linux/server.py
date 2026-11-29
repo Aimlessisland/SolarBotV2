@@ -17,7 +17,7 @@ except ImportError:
     cv2 = None
 
 PORT = 1711
-POLL_MS = 1200
+POLL_MS = 1000
 MAX_STRIP_ITEMS = 50
 CACHE_MAX = 400
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
@@ -31,15 +31,20 @@ def natural_key(text):
     return [int(c) if c.isdigit() else c.lower() for c in _SPLIT_RE.split(text)]
 
 
+def file_version_tag(st):
+    return f"{st.st_mtime_ns}_{st.st_size}"
+
+
 def get_resized_image(fs_path, max_w, quality, cache_dict):
     if cv2 is None:
         return None, None
     try:
-        mtime = os.path.getmtime(fs_path)
+        st = os.stat(fs_path)
     except OSError:
         return None, None
 
-    key = (fs_path, mtime, max_w, quality)
+    # Key includes mtime_ns + size so overwritten/cleared filenames never collide
+    key = (fs_path, st.st_mtime_ns, st.st_size, max_w, quality)
     cached = cache_dict.get(key)
     if cached is not None:
         cache_dict.move_to_end(key)
@@ -105,14 +110,19 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
         with os.scandir(fs_path) as it:
             for entry in it:
                 name = entry.name
-                if entry.is_dir():
-                    dirs.append(name)
-                elif name.lower().endswith(IMG_EXTS):
-                    images.append(name)
-                else:
-                    other_files.append(name)
+                try:
+                    if entry.is_dir():
+                        dirs.append(name)
+                    elif name.lower().endswith(IMG_EXTS):
+                        st = entry.stat()
+                        if st.st_size > 0:  # Skip half-written frames currently being saved
+                            images.append((name, file_version_tag(st)))
+                    else:
+                        other_files.append(name)
+                except OSError:
+                    continue
         dirs.sort(key=natural_key)
-        images.sort(key=natural_key)
+        images.sort(key=lambda item: natural_key(item[0]))
         other_files.sort(key=natural_key)
         return dirs, images, other_files
 
@@ -147,7 +157,7 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
             payload = json.dumps(
-                [{"name": n, "url": urllib.parse.quote(n)} for n in images]
+                [{"name": n, "url": urllib.parse.quote(n), "v": v} for n, v in images]
             ).encode("utf-8")
             self._send_bytes(payload, "application/json", "no-store", allow_gzip=True)
             return
@@ -174,7 +184,7 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
                             )
 
             payload = json.dumps(packed).encode("utf-8")
-            self._send_bytes(payload, "application/json", "public, max-age=3600", allow_gzip=True)
+            self._send_bytes(payload, "application/json", "no-store", allow_gzip=True)
             return
 
         if parsed.path == "/__view__":
@@ -192,7 +202,7 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
                     fs_path, max_w=800, quality=68, cache_dict=_preview_cache
                 )
                 if comp_bytes is not None:
-                    self._send_bytes(comp_bytes, mime, "public, max-age=3600", allow_gzip=False)
+                    self._send_bytes(comp_bytes, mime, "no-store", allow_gzip=False)
                     return
 
             self.path = target_url
@@ -203,7 +213,7 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
 
     def end_headers(self):
         if self.path.lower().endswith(IMG_EXTS):
-            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
     def do_POST(self):
@@ -275,7 +285,7 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
         )
 
         img_data = json.dumps(
-            [{"name": name, "url": urllib.parse.quote(name)} for name in images]
+            [{"name": name, "url": urllib.parse.quote(name), "v": v} for name, v in images]
         ).replace("</", "<\\/")
 
         page = f"""<!DOCTYPE html>
@@ -377,6 +387,7 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
   let idx = 0;
   let isHoveringStrip = false;
   let pollingBusy = false;
+  // Cache key includes version (mtime_ns + size) so overwritten filenames always refresh
   const thumbDataCache = new Map();
 
   const stripEl = document.getElementById("thumb-strip");
@@ -392,16 +403,22 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
       : window.location.pathname + "/";
   }}
 
+  function cacheKey(item) {{
+    return `${{item.name}}::${{item.v}}`;
+  }}
+
   async function fetchBatchThumbs(sliceItems) {{
-    const missing = sliceItems.map(it => it.name).filter(n => !thumbDataCache.has(n));
+    const missing = sliceItems.filter(it => !thumbDataCache.has(cacheKey(it))).map(it => it.name);
     if (!missing.length) return;
     try {{
-      const url = `/__batch_thumbs__?path=${{encodeURIComponent(baseDirUrl())}}&files=${{encodeURIComponent(missing.join(","))}}`;
-      const res = await fetch(url);
+      const url = `/__batch_thumbs__?path=${{encodeURIComponent(baseDirUrl())}}&files=${{encodeURIComponent(missing.join(","))}}&t=${{Date.now()}}`;
+      const res = await fetch(url, {{ cache: "no-store" }});
       if (!res.ok) return;
       const packed = await res.json();
-      for (const [name, dataUri] of Object.entries(packed)) {{
-        thumbDataCache.set(name, dataUri);
+      for (const it of sliceItems) {{
+        if (packed[it.name]) {{
+          thumbDataCache.set(cacheKey(it), packed[it.name]);
+        }}
       }}
     }} catch (_) {{}}
   }}
@@ -421,7 +438,7 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
       box.onclick = () => {{ followEl.checked = false; show(realIdx, true); }};
 
       const img = document.createElement("img");
-      img.src = thumbDataCache.get(item.name) || item.url;
+      img.src = thumbDataCache.get(cacheKey(item)) || `${{item.url}}?v=${{item.v}}`;
       img.alt = item.name;
 
       const badge = document.createElement("span");
@@ -438,10 +455,11 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
   function show(i, centerThumb = true) {{
     if (!images.length) return;
     idx = (i + images.length) % images.length;
+    const item = images[idx];
 
     const rawFlag = rawHQEl.checked ? "1" : "0";
-    previewEl.src = `/__view__?file=${{encodeURIComponent(baseDirUrl() + images[idx].name)}}&raw=${{rawFlag}}`;
-    infoEl.textContent = `[ ${{idx + 1}} / ${{images.length}} ]  ${{images[idx].name}}`;
+    previewEl.src = `/__view__?file=${{encodeURIComponent(baseDirUrl() + item.name)}}&raw=${{rawFlag}}&v=${{item.v}}`;
+    infoEl.textContent = `[ ${{idx + 1}} / ${{images.length}} ]  ${{item.name}}`;
 
     const prevActive = stripEl.querySelector(".thumb-item.active");
     if (prevActive) prevActive.classList.remove("active");
@@ -466,13 +484,20 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
     try {{
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 3000);
-      const res = await fetch(`/__list__?path=${{encodeURIComponent(window.location.pathname)}}`, {{ signal: ctrl.signal }});
+      const res = await fetch(`/__list__?path=${{encodeURIComponent(window.location.pathname)}}&t=${{Date.now()}}`, {{
+        signal: ctrl.signal,
+        cache: "no-store"
+      }});
       clearTimeout(timer);
       if (!res.ok) return;
 
       const latest = await res.json();
+      // Detect any change in count, last filename, OR file mtime/size (overwritten files)
       const changed = latest.length !== images.length ||
-        (latest.length > 0 && latest[latest.length - 1].name !== images[images.length - 1].name);
+        (latest.length > 0 && (
+          latest[latest.length - 1].name !== images[images.length - 1].name ||
+          latest[latest.length - 1].v !== images[images.length - 1].v
+        ));
       if (!changed) return;
 
       const wasAtEnd = followEl.checked || idx >= images.length - 1;
