@@ -116,6 +116,71 @@ def fit_curve_3pts(p1, p2, p3, axis="y_along_x", num_points=60):
 
     return pts.astype(np.int32).reshape((-1, 1, 2))
 
+# ==========================================================
+# MODULAR AI LAYER (BLOCK 1: MOON-FLOOR LINE CLEANER ONLY)
+# ==========================================================
+YOLO_LINE_MODEL_PATH = "ai_data/line_cleaner.onnx"
+yolo_line_model = None
+
+if os.path.exists(YOLO_LINE_MODEL_PATH):
+    try:
+        from ultralytics import YOLO
+        yolo_line_model = YOLO(YOLO_LINE_MODEL_PATH, task="segment")
+        print(f"[AI READY] Loaded moon-floor segmenter: {YOLO_LINE_MODEL_PATH}")
+    except Exception as e:
+        print(f"[AI WARNING] Line model load skipped: {e}")
+
+
+def ai_layer(masked_edges, raw_img, roi_mask=None):
+    """
+    Block 1 only: Cleans rough 'moon-floor' craters & sun glare out of masked_edges
+    before leftTracking() and frontTracking() run.
+    """
+    # INSTANT OFF-SWITCH: Uncomment the next line to revert to 100% pure OpenCV
+    # return masked_edges, {"ai_mode": "OFF"}
+
+    h, w = masked_edges.shape[:2]
+    ai_flags = {"ai_mode": "FALLBACK_FILTER"}
+
+    # ----------------------------------------------------------
+    # BLOCK 1: # --- MOON-FLOOR / GLARE LINE CLEANER ---
+    # ----------------------------------------------------------
+    if yolo_line_model is not None:
+        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.40, verbose=False)
+        res = results[0]
+        if res.masks is not None and len(res.masks.data) > 0:
+            combined_mask = np.zeros((h, w), dtype=np.uint8)
+            for m in res.masks.data.cpu().numpy():
+                resized_m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+                combined_mask[resized_m > 0.5] = 255
+            if roi_mask is not None:
+                combined_mask = cv2.bitwise_and(combined_mask, combined_mask, mask=roi_mask)
+
+            cleaned_edges = cv2.Canny(combined_mask, 50, 150)
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+            cleaned_edges = cv2.dilate(cleaned_edges, kernel, iterations=1)
+            ai_flags["ai_mode"] = "YOLOv8_SEG"
+        else:
+            cleaned_edges = masked_edges
+    else:
+        # Active right now (zero dataset needed): wipes moon-floor crater dots & bridges line gaps
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(masked_edges, connectivity=8)
+        cleaned_edges = np.zeros_like(masked_edges)
+        for label_id in range(1, num_labels):
+            area = stats[label_id, cv2.CC_STAT_AREA]
+            span = max(stats[label_id, cv2.CC_STAT_WIDTH], stats[label_id, cv2.CC_STAT_HEIGHT])
+            if area >= 35 and span >= 22:
+                cleaned_edges[labels == label_id] = 255
+
+        v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 19))
+        h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (19, 3))
+        cleaned_edges = cv2.bitwise_or(
+            cv2.morphologyEx(cleaned_edges, cv2.MORPH_CLOSE, v_kernel),
+            cv2.morphologyEx(cleaned_edges, cv2.MORPH_CLOSE, h_kernel),
+        )
+
+    return cleaned_edges, ai_flags
+
 
 # ==========================================================
 # PROCESS & TRACE PIPELINE
@@ -178,7 +243,9 @@ def process_and_trace():
     mask = np.zeros((h, w), dtype=np.uint8)
     cv2.fillPoly(mask, [polygon_points], 255)
 
-    masked_edges = cv2.bitwise_and(edges, edges, mask=mask)
+    raw_masked_edges = cv2.bitwise_and(edges, edges, mask=mask)
+    masked_edges, ai_flags = ai_layer(raw_masked_edges, img, roi_mask=mask)
+    cv2.imwrite(os.path.join(OUTPUT_DIR, "latest_ai_comparison.jpg"), np.hstack([raw_masked_edges, masked_edges]))
     traced_image = cv2.cvtColor(masked_edges, cv2.COLOR_GRAY2BGR)
 
     cm_calib = np.array([65,    60,  55,    50,  45,    40,  35,  30,  25,  20,  15,  10,    9,     8,     7,     6,     5,   0], dtype=float)
