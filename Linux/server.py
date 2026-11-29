@@ -1,4 +1,5 @@
 import base64
+import glob
 import gzip
 import html
 import http.server
@@ -7,6 +8,8 @@ import os
 import re
 import shutil
 import socket
+import subprocess
+import threading
 import urllib.parse
 from collections import OrderedDict
 from http import HTTPStatus
@@ -26,6 +29,11 @@ _SPLIT_RE = re.compile(r"(\d+)")
 _thumb_cache = OrderedDict()
 _preview_cache = OrderedDict()
 
+_train_status = {
+    "running": False,
+    "log": "Idle. Label your white border polygons, then click 'Train & Export ONNX'.",
+}
+
 
 def natural_key(text):
     return [int(c) if c.isdigit() else c.lower() for c in _SPLIT_RE.split(text)]
@@ -33,6 +41,27 @@ def natural_key(text):
 
 def file_version_tag(st):
     return f"{st.st_mtime_ns}_{st.st_size}"
+
+
+def find_solarbot_root(serve_root):
+    """Locate SolarBotV2/Linux/solarBot strictly within serve_root without creating anything."""
+    serve_root = os.path.realpath(serve_root)
+    if os.path.basename(serve_root) == "solarBot":
+        return serve_root
+    for rel in ("Linux/solarBot", "SolarBotV2/Linux/solarBot", "solarBot"):
+        candidate = os.path.realpath(os.path.join(serve_root, rel))
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def is_inside_solarbot_fs(serve_root, fs_dir):
+    """True if the real filesystem directory being viewed IS solarBot or inside it."""
+    sb_root = find_solarbot_root(serve_root)
+    if not sb_root:
+        return False
+    real_dir = os.path.realpath(fs_dir)
+    return real_dir == sb_root or real_dir.startswith(sb_root + os.sep)
 
 
 def get_resized_image(fs_path, max_w, quality, cache_dict):
@@ -43,7 +72,6 @@ def get_resized_image(fs_path, max_w, quality, cache_dict):
     except OSError:
         return None, None
 
-    # Key includes mtime_ns + size so overwritten/cleared filenames never collide
     key = (fs_path, st.st_mtime_ns, st.st_size, max_w, quality)
     cached = cache_dict.get(key)
     if cached is not None:
@@ -72,6 +100,284 @@ def get_resized_image(fs_path, max_w, quality, cache_dict):
     if len(cache_dict) > CACHE_MAX:
         cache_dict.popitem(last=False)
     return result
+
+
+def _run_training_job(sb_root):
+    _train_status["running"] = True
+    _train_status["log"] = f"Working strictly inside: {sb_root}\n"
+    try:
+        bank_dir = os.path.join(sb_root, "training_bank")
+        ds_dir = os.path.join(sb_root, "moon_ds")
+        ai_dir = os.path.join(sb_root, "ai_data")
+
+        if not os.path.isdir(bank_dir):
+            _train_status["log"] += "[ERROR] training_bank/ does not exist inside solarBot yet.\n"
+            return
+
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        os.makedirs(os.path.join(ds_dir, "images", "train"), exist_ok=True)
+        os.makedirs(os.path.join(ds_dir, "labels", "train"), exist_ok=True)
+        os.makedirs(ai_dir, exist_ok=True)
+
+        imgs = sorted(glob.glob(os.path.join(bank_dir, "**", "*.jpg"), recursive=True))
+        paired = 0
+        for idx, img_path in enumerate(imgs):
+            txt_path = os.path.splitext(img_path)[0] + ".txt"
+            if os.path.exists(txt_path) and os.path.getsize(txt_path) > 0:
+                out_name = f"frame_{idx:04d}"
+                shutil.copy(img_path, os.path.join(ds_dir, "images", "train", f"{out_name}.jpg"))
+                shutil.copy(txt_path, os.path.join(ds_dir, "labels", "train", f"{out_name}.txt"))
+                paired += 1
+
+        _train_status["log"] += f"Found {paired} labeled image pairs inside training_bank/.\n"
+        if paired == 0:
+            _train_status["log"] += "[ERROR] No labeled .txt files found! Label your images first.\n"
+            return
+
+        yaml_path = os.path.join(ds_dir, "dataset.yaml")
+        with open(yaml_path, "w") as f:
+            f.write(f"path: {ds_dir}\ntrain: images/train\nval: images/train\nnames:\n  0: panel_border\n")
+
+        train_script = (
+            "import os; from ultralytics import YOLO; "
+            f"m = YOLO({repr(os.path.join(sb_root, 'yolov8n-seg.pt'))}); "
+            f"m.train(data={repr(yaml_path)}, epochs=80, imgsz=320, batch=4, device='cpu', hsv_v=0.5, degrees=12.0, fliplr=0.0); "
+            "p = m.export(format='onnx', imgsz=320); "
+            f"os.replace(p, {repr(os.path.join(ai_dir, 'line_cleaner.onnx'))}); "
+            "print('[SUCCESS] Saved ai_data/line_cleaner.onnx')"
+        )
+        proc = subprocess.Popen(
+            ["python3", "-c", train_script],
+            cwd=sb_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for line in proc.stdout:
+            _train_status["log"] += line
+        proc.wait()
+    except Exception as e:
+        _train_status["log"] += f"\n[ERROR] {e}\n"
+    finally:
+        _train_status["running"] = False
+
+
+STUDIO_HTML = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SolarBot AI Label & Train Studio</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #121212; color: #eee; font-family: monospace; min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 12px; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; background: #1e1e1e; padding: 10px 14px; border-radius: 6px; border: 1px solid #333; margin-bottom: 10px; width: 100%; max-width: 1150px; }
+  select, button { background: #2a2a2a; color: #fff; border: 1px solid #555; padding: 6px 11px; border-radius: 4px; cursor: pointer; font-family: monospace; font-size: 13px; }
+  button:hover { background: #3d3d3d; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .b-blue { background: #1d4ed8; border-color: #3b82f6; }
+  .b-green { background: #15803d; border-color: #22c55e; }
+  .b-yellow { background: #a16207; border-color: #eab308; }
+  .b-red { background: #991b1b; border-color: #ef4444; }
+  .b-purple { background: #6b21a8; border-color: #a855f7; }
+  a.back { text-decoration: none; background: #263238; color: #80cbc4; border: 1px solid #37474f; padding: 6px 10px; border-radius: 4px; font-size: 13px; }
+  canvas { border: 2px solid #444; border-radius: 4px; cursor: crosshair; max-width: 96vw; background: #000; }
+  .hint { color: #aaa; font-size: 12px; margin: 8px 0; text-align: center; }
+  pre { background: #090d16; color: #38bdf8; padding: 10px; border-radius: 6px; width: 100%; max-width: 1150px; max-height: 170px; overflow-y: auto; font-size: 12px; border: 1px solid #333; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <a class="back" href="../">⬅ Back</a>
+    <select id="folderSel" onchange="loadFolder()"></select>
+    <button class="b-blue" onclick="importForward()">+ Import imgForward/</button>
+    <button onclick="prevImg()">◀ Prev</button>
+    <span id="counter" style="min-width:190px; text-align:center; font-weight:bold;">0 / 0</span>
+    <button onclick="nextImg()">Next ▶</button>
+    <button class="b-yellow" onclick="undoPoint()">Undo (Z)</button>
+    <button class="b-red" onclick="clearAll()">Clear (C)</button>
+    <button class="b-green" onclick="saveAndNext()">Save & Next (Enter)</button>
+    <button class="b-purple" id="trainBtn" onclick="startTrain()">⚡ Train & Export ONNX</button>
+  </div>
+
+  <canvas id="canvas"></canvas>
+
+  <div class="hint">
+    <b>Left-click</b> corners around the white border tape • <b>Right-click</b> (or <b>N</b>) to finish one strip & start a 2nd strip (front edge) • <b>Enter</b> to save & advance.
+  </div>
+
+  <pre id="logBox">Loading status...</pre>
+
+<script>
+let files = [];
+let idx = 0;
+let polygons = [[]];
+let img = new Image();
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+
+async function refreshFolders(selectVal) {
+  const res = await fetch("/__ai_folders__");
+  const folders = await res.json();
+  const sel = document.getElementById("folderSel");
+  sel.innerHTML = folders.map(f => `<option value="${f}">${f}</option>`).join("");
+  if (selectVal && folders.includes(selectVal)) sel.value = selectVal;
+  await loadFolder();
+}
+
+async function loadFolder() {
+  const folder = document.getElementById("folderSel").value;
+  if (!folder) {
+    document.getElementById("counter").innerText = "No folder yet (click + Import)";
+    return;
+  }
+  const res = await fetch("/__ai_list__?folder=" + encodeURIComponent(folder));
+  files = await res.json();
+  if (files.length > 0) loadIdx(0);
+  else {
+    document.getElementById("counter").innerText = "0 / 0 (Empty)";
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+}
+
+async function loadIdx(i) {
+  idx = Math.max(0, Math.min(files.length - 1, i));
+  const item = files[idx];
+  const folder = document.getElementById("folderSel").value;
+  const tag = item.labeled ? " [LABELED]" : " [UNLABELED]";
+  const counterEl = document.getElementById("counter");
+  counterEl.innerText = `${idx + 1}/${files.length}: ${item.name}${tag}`;
+  counterEl.style.color = item.labeled ? "#4ade80" : "#ffd54f";
+
+  const lblRes = await fetch(`/__ai_label__?folder=${encodeURIComponent(folder)}&file=${encodeURIComponent(item.name)}`);
+  polygons = await lblRes.json();
+  if (!polygons || polygons.length === 0) polygons = [[]];
+  else polygons.push([]);
+
+  img.onload = () => {
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    draw();
+  };
+  img.src = `/__ai_img__?folder=${encodeURIComponent(folder)}&file=${encodeURIComponent(item.name)}&t=${Date.now()}`;
+}
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0);
+  polygons.forEach(poly => {
+    if (poly.length === 0) return;
+    ctx.beginPath();
+    ctx.moveTo(poly[0].x, poly[0].y);
+    for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i].x, poly[i].y);
+    if (poly.length >= 3) ctx.closePath();
+    ctx.fillStyle = "rgba(34, 197, 94, 0.35)";
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#22c55e";
+    ctx.stroke();
+    poly.forEach(pt => {
+      ctx.fillStyle = "#ef4444";
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  });
+}
+
+canvas.addEventListener("mousedown", (e) => {
+  if (e.button === 2) {
+    if (polygons[polygons.length - 1].length >= 3) polygons.push([]);
+    draw();
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const y = (e.clientY - rect.top) * (canvas.height / rect.height);
+  polygons[polygons.length - 1].push({ x, y });
+  draw();
+});
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+
+function undoPoint() {
+  let cur = polygons[polygons.length - 1];
+  if (cur.length === 0 && polygons.length > 1) {
+    polygons.pop();
+    cur = polygons[polygons.length - 1];
+  }
+  cur.pop();
+  draw();
+}
+
+function clearAll() {
+  polygons = [[]];
+  draw();
+}
+
+async function saveAndNext() {
+  if (files.length === 0) return;
+  const folder = document.getElementById("folderSel").value;
+  const valid = polygons.filter(p => p.length >= 3);
+  await fetch("/__ai_save__", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      folder,
+      file: files[idx].name,
+      width: canvas.width,
+      height: canvas.height,
+      polygons: valid
+    })
+  });
+  files[idx].labeled = valid.length > 0;
+  if (idx < files.length - 1) loadIdx(idx + 1);
+  else loadIdx(idx);
+}
+
+async function importForward() {
+  const spot = prompt("Folder name inside solarBot/training_bank/ (e.g. run1, blue_mat):", "run1");
+  if (!spot) return;
+  const res = await fetch("/__ai_import__?spot=" + encodeURIComponent(spot));
+  const data = await res.json();
+  if (data.error) { alert(data.error); return; }
+  alert(`Copied ${data.copied} images from solarBot/imgForward/ into solarBot/training_bank/${spot}/`);
+  await refreshFolders("training_bank/" + spot);
+}
+
+async function startTrain() {
+  if (!confirm("Train YOLOv8n-seg on labeled images inside solarBot/training_bank/ and export solarBot/ai_data/line_cleaner.onnx?")) return;
+  await fetch("/__ai_train__", { method: "POST" });
+}
+
+setInterval(async () => {
+  try {
+    const res = await fetch("/__ai_train_status__");
+    const data = await res.json();
+    const box = document.getElementById("logBox");
+    box.innerText = data.log;
+    box.scrollTop = box.scrollHeight;
+    document.getElementById("trainBtn").disabled = data.running;
+  } catch (_) {}
+}, 1500);
+
+function prevImg() { loadIdx(idx - 1); }
+function nextImg() { loadIdx(idx + 1); }
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") saveAndNext();
+  else if (e.key.toLowerCase() === "z") undoPoint();
+  else if (e.key.toLowerCase() === "c") clearAll();
+  else if (e.key.toLowerCase() === "n") {
+    if (polygons[polygons.length - 1].length >= 3) polygons.push([]);
+    draw();
+  }
+});
+
+refreshFolders();
+</script>
+</body>
+</html>
+"""
 
 
 class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
@@ -105,6 +411,16 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
             )
         return super().translate_path(path)
 
+    def _safe_solarbot_subdir(self, rel_folder):
+        """Strictly resolve paths ONLY inside SolarBotV2/Linux/solarBot."""
+        sb_root = find_solarbot_root(self.directory)
+        if not sb_root:
+            return None
+        target = os.path.abspath(os.path.join(sb_root, rel_folder.lstrip("/")))
+        if target != sb_root and not target.startswith(sb_root + os.sep):
+            return None
+        return target
+
     def _scan_dir(self, fs_path):
         dirs, images, other_files = [], [], []
         with os.scandir(fs_path) as it:
@@ -115,7 +431,7 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
                         dirs.append(name)
                     elif name.lower().endswith(IMG_EXTS):
                         st = entry.stat()
-                        if st.st_size > 0:  # Skip half-written frames currently being saved
+                        if st.st_size > 0:
                             images.append((name, file_version_tag(st)))
                     else:
                         other_files.append(name)
@@ -146,6 +462,103 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+
+        # Studio UI route (only works if SolarBotV2/Linux/solarBot exists; creates NO folders on load)
+        if parsed.path.endswith("/ai_studio"):
+            if not find_solarbot_root(self.directory):
+                self.send_error(HTTPStatus.NOT_FOUND, "SolarBotV2/Linux/solarBot not found")
+                return
+            self._send_bytes(
+                STUDIO_HTML.encode("utf-8"), "text/html; charset=utf-8", "no-store", allow_gzip=True
+            )
+            return
+
+        if parsed.path == "/__ai_folders__":
+            sb_root = find_solarbot_root(self.directory)
+            folders = []
+            if sb_root:
+                bank_dir = os.path.join(sb_root, "training_bank")
+                if os.path.isdir(bank_dir):
+                    for sub in sorted(os.listdir(bank_dir), key=natural_key):
+                        if os.path.isdir(os.path.join(bank_dir, sub)):
+                            folders.append(f"training_bank/{sub}")
+                if os.path.isdir(os.path.join(sb_root, "imgForward")):
+                    folders.append("imgForward")
+            self._send_bytes(json.dumps(folders).encode("utf-8"), "application/json")
+            return
+
+        if parsed.path == "/__ai_list__":
+            folder = qs.get("folder", [""])[0]
+            target = self._safe_solarbot_subdir(folder)
+            items = []
+            if target and os.path.isdir(target):
+                names = [
+                    n for n in os.listdir(target)
+                    if n.lower().endswith(IMG_EXTS) and os.path.isfile(os.path.join(target, n))
+                ]
+                names.sort(key=natural_key)
+                for n in names:
+                    txt = os.path.join(target, os.path.splitext(n)[0] + ".txt")
+                    labeled = os.path.exists(txt) and os.path.getsize(txt) > 0
+                    items.append({"name": n, "labeled": labeled})
+            self._send_bytes(json.dumps(items).encode("utf-8"), "application/json")
+            return
+
+        if parsed.path == "/__ai_label__":
+            folder = qs.get("folder", [""])[0]
+            fname = os.path.basename(qs.get("file", [""])[0])
+            target = self._safe_solarbot_subdir(folder)
+            polys = []
+            if target and fname and cv2 is not None:
+                img_path = os.path.join(target, fname)
+                txt_path = os.path.join(target, os.path.splitext(fname)[0] + ".txt")
+                if os.path.exists(txt_path) and os.path.exists(img_path):
+                    im = cv2.imread(img_path)
+                    if im is not None:
+                        h, w = im.shape[:2]
+                        with open(txt_path) as f:
+                            for line in f:
+                                parts = line.strip().split()
+                                if len(parts) >= 7:
+                                    c = list(map(float, parts[1:]))
+                                    polys.append(
+                                        [{"x": c[i] * w, "y": c[i + 1] * h} for i in range(0, len(c), 2)]
+                                    )
+            self._send_bytes(json.dumps(polys).encode("utf-8"), "application/json")
+            return
+
+        if parsed.path == "/__ai_img__":
+            folder = qs.get("folder", [""])[0]
+            fname = os.path.basename(qs.get("file", [""])[0])
+            target = self._safe_solarbot_subdir(folder)
+            fpath = os.path.join(target, fname) if target and fname else ""
+            if fpath and os.path.isfile(fpath):
+                with open(fpath, "rb") as f:
+                    self._send_bytes(f.read(), "image/jpeg", "no-store")
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND, "Image not found")
+            return
+
+        if parsed.path == "/__ai_import__":
+            sb_root = find_solarbot_root(self.directory)
+            if not sb_root:
+                self._send_bytes(json.dumps({"error": "solarBot folder not found"}).encode("utf-8"), "application/json")
+                return
+            spot = "".join(c for c in qs.get("spot", ["run1"])[0] if c.isalnum() or c in ("_", "-")) or "run1"
+            dest = os.path.join(sb_root, "training_bank", spot)
+            os.makedirs(dest, exist_ok=True)
+            fwd = os.path.join(sb_root, "imgForward")
+            copied = 0
+            if os.path.isdir(fwd):
+                for p in sorted(glob.glob(os.path.join(fwd, "front_*.jpg"))):
+                    shutil.copy(p, os.path.join(dest, os.path.basename(p)))
+                    copied += 1
+            self._send_bytes(json.dumps({"copied": copied}).encode("utf-8"), "application/json")
+            return
+
+        if parsed.path == "/__ai_train_status__":
+            self._send_bytes(json.dumps(_train_status).encode("utf-8"), "application/json")
+            return
 
         if parsed.path == "/__list__":
             target_url = qs.get("path", ["/"])[0]
@@ -218,6 +631,44 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
+
+        if parsed.path == "/__ai_save__":
+            content_len = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_len) if content_len > 0 else b"{}"
+            try:
+                data = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                self.send_error(HTTPStatus.BAD_REQUEST, "Invalid JSON")
+                return
+
+            target = self._safe_solarbot_subdir(data.get("folder", ""))
+            fname = os.path.basename(data.get("file", ""))
+            if not target or not os.path.isdir(target) or not fname:
+                self.send_error(HTTPStatus.BAD_REQUEST, "Invalid target inside solarBot")
+                return
+
+            w, h = float(data["width"]), float(data["height"])
+            txt_path = os.path.join(target, os.path.splitext(fname)[0] + ".txt")
+            lines = []
+            for poly in data.get("polygons", []):
+                if len(poly) >= 3:
+                    coords = " ".join(f"{pt['x'] / w:.6f} {pt['y'] / h:.6f}" for pt in poly)
+                    lines.append(f"0 {coords}")
+            with open(txt_path, "w") as f:
+                f.write("\n".join(lines))
+
+            self._send_bytes(b'{"ok":true}', "application/json", "no-store")
+            return
+
+        if parsed.path == "/__ai_train__":
+            sb_root = find_solarbot_root(self.directory)
+            if sb_root and not _train_status["running"]:
+                threading.Thread(
+                    target=_run_training_job, args=(sb_root,), daemon=True
+                ).start()
+            self._send_bytes(b'{"started":true}', "application/json", "no-store")
+            return
+
         if parsed.path != "/__clear_folder__":
             self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
             return
@@ -278,6 +729,15 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
             href = urllib.parse.quote(f)
             nav_links.append(f'<a class="chip file" href="{href}">📄 {html.escape(f)}</a>')
 
+        # Only show AI Studio button when inside SolarBotV2/Linux/solarBot (or its subfolders)
+        in_sb = is_inside_solarbot_fs(self.directory, path)
+        base_url = rel_path if rel_path.endswith("/") else rel_path + "/"
+        studio_btn_html = (
+            f'<a class="studio-btn" href="{base_url}ai_studio">🏷️ AI Label & Train Studio</a>'
+            if in_sb
+            else ""
+        )
+
         clear_btn_html = (
             '<button class="danger" onclick="clearFolder()">🗑️ Clear Content</button>'
             if rel_path != "/"
@@ -306,6 +766,8 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
   .dir:hover {{ background: #37474f; }}
   .file {{ background: #222; color: #bbb; border: 1px solid #333; }}
   .file:hover {{ background: #333; }}
+  .studio-btn {{ text-decoration: none; background: #4c1d95; color: #e9d5ff; border: 1px solid #a855f7; padding: 4px 10px; border-radius: 4px; font-size: 12px; }}
+  .studio-btn:hover {{ background: #5b21b6; }}
 
   #viewer {{ flex: 1; min-height: 0; display: none; flex-direction: column; align-items: center; justify-content: space-between; padding: 8px 10px 6px; }}
   .main-stage {{ flex: 1; min-height: 0; width: 100%; display: flex; align-items: center; justify-content: center; }}
@@ -364,7 +826,10 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
   <header>
     <div class="topbar">
       <div class="path">{title}</div>
-      {clear_btn_html}
+      <div style="display:flex; gap:8px; align-items:center;">
+        {studio_btn_html}
+        {clear_btn_html}
+      </div>
     </div>
     <div class="links">{''.join(nav_links)}</div>
   </header>
@@ -387,7 +852,6 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
   let idx = 0;
   let isHoveringStrip = false;
   let pollingBusy = false;
-  // Cache key includes version (mtime_ns + size) so overwritten filenames always refresh
   const thumbDataCache = new Map();
 
   const stripEl = document.getElementById("thumb-strip");
@@ -492,7 +956,6 @@ class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
       if (!res.ok) return;
 
       const latest = await res.json();
-      // Detect any change in count, last filename, OR file mtime/size (overwritten files)
       const changed = latest.length !== images.length ||
         (latest.length > 0 && (
           latest[latest.length - 1].name !== images[images.length - 1].name ||
