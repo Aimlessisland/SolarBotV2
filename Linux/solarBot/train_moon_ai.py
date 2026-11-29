@@ -4,7 +4,6 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-# 1. Auto-build YOLO-seg dataset from your existing imgForward/ frames
 os.makedirs("moon_ds/images/train", exist_ok=True)
 os.makedirs("moon_ds/labels/train", exist_ok=True)
 
@@ -22,14 +21,30 @@ for idx, path in enumerate(imgs):
         continue
     h, w = img.shape[:2]
 
-    # Extract clean white tape lines as ground-truth segmentation polygons
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    _, thresh = cv2.threshold(gray, 190, 255, cv2.THRESH_BINARY)
-    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # 1. Mask out background room clutter (keeps only the panel/mat region)
+    roi_mask = np.zeros((h, w), dtype=np.uint8)
+    roi_poly = np.array([
+        [int(w * 0.25), int(h * 0.14)],
+        [int(w * 0.72), int(h * 0.14)],
+        [int(w * 0.98), int(h * 0.72)],
+        [int(w * 0.00), int(h * 0.72)],
+    ], dtype=np.int32)
+    cv2.fillPoly(roi_mask, [roi_poly], 255)
+
+    # 2. Isolate WHITE tape only (High Value/Brightness + Low Saturation -> rejects blue mat!)
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    white_tape = cv2.inRange(hsv, (0, 0, 185), (180, 65, 255))
+    white_tape = cv2.bitwise_and(white_tape, white_tape, mask=roi_mask)
+
+    # Clean up tiny speckles and connect tape segments
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    white_tape = cv2.morphologyEx(white_tape, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(white_tape, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     label_lines = []
     for cnt in contours:
-        if cv2.contourArea(cnt) < 150:
+        if cv2.contourArea(cnt) < 200:
             continue
         eps = 0.01 * cv2.arcLength(cnt, True)
         approx = cv2.approxPolyDP(cnt, eps, True).reshape(-1, 2)
@@ -38,9 +53,10 @@ for idx, path in enumerate(imgs):
             label_lines.append(f"0 {coords}")
 
     if not label_lines:
+        print(f"  [SKIP] {os.path.basename(path)} — no clear white border tape found")
         continue
 
-    # Add synthetic moon-floor crater speckles to the training image so the AI learns to ignore them
+    # 3. Add synthetic crater/texture noise so the AI learns to ignore rough bumps
     noisy_img = img.copy()
     rng = np.random.default_rng(idx)
     for _ in range(250):
@@ -55,17 +71,29 @@ for idx, path in enumerate(imgs):
         f.write("\n".join(label_lines))
     valid_count += 1
 
-print(f"Auto-labeled {valid_count} training frames with synthetic moon-crater noise.")
+print(f"Auto-labeled {valid_count} valid frames.")
+if valid_count == 0:
+    print("[ERROR] 0 frames had valid white tape labels. Check lighting or capture more frames.")
+    exit(1)
 
-# 2. Write dataset.yaml using absolute path so YOLO finds it reliably
+# 4. Write dataset.yaml
 ds_abs_path = os.path.abspath("moon_ds")
 with open("moon_ds/dataset.yaml", "w") as f:
     f.write(f"path: {ds_abs_path}\ntrain: images/train\nval: images/train\nnames:\n  0: panel_border\n")
 
-# 3. Train YOLOv8n-seg on CPU and export directly to ai_data/line_cleaner.onnx
+# 5. Train YOLOv8n-seg with lighting/angle augmentation & export to ONNX
 os.makedirs("ai_data", exist_ok=True)
 model = YOLO("yolov8n-seg.pt")
-model.train(data="moon_ds/dataset.yaml", epochs=35, imgsz=320, batch=8, device="cpu")
+model.train(
+    data="moon_ds/dataset.yaml",
+    epochs=60,
+    imgsz=320,
+    batch=4,
+    device="cpu",
+    hsv_v=0.5,
+    degrees=12.0,
+    fliplr=0.0,
+)
 exported_path = model.export(format="onnx", imgsz=320)
 
 os.replace(exported_path, "ai_data/line_cleaner.onnx")
