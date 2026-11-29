@@ -5,20 +5,79 @@ import json
 import os
 import re
 import shutil
-import socketserver
 import urllib.parse
+from collections import OrderedDict
 from http import HTTPStatus
 
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
 PORT = 1711
-AUTO_RELOAD_MS = 3000  # Auto-refresh interval (3 seconds)
+POLL_MS = 1000
+MAX_STRIP_ITEMS = 60  # Prevent browser from flooding 500+ requests at once
+THUMB_CACHE_MAX = 400
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
+_SPLIT_RE = re.compile(r"(\d+)")
+_thumb_cache = OrderedDict()
 
 
 def natural_key(text):
-    return [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", text)]
+    return [int(c) if c.isdigit() else c.lower() for c in _SPLIT_RE.split(text)]
 
 
-class GalleryHandler(http.server.SimpleHTTPRequestHandler):
+def get_thumbnail_bytes(fs_path):
+    if cv2 is None:
+        return None
+    try:
+        mtime = os.path.getmtime(fs_path)
+    except OSError:
+        return None
+
+    key = (fs_path, mtime)
+    cached = _thumb_cache.get(key)
+    if cached is not None:
+        _thumb_cache.move_to_end(key)
+        return cached
+
+    img = cv2.imread(fs_path)
+    if img is None:
+        return None
+
+    h, w = img.shape[:2]
+    target_w = 168
+    target_h = max(1, int(h * (target_w / max(1, w))))
+    small = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
+    if not ok:
+        return None
+
+    data = buf.tobytes()
+    _thumb_cache[key] = data
+    if len(_thumb_cache) > THUMB_CACHE_MAX:
+        _thumb_cache.popitem(last=False)
+    return data
+
+
+class FastGalleryHandler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def copyfile(self, source, outputfile):
+        try:
+            super().copyfile(source, outputfile)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
     def translate_path(self, path):
         parsed = urllib.parse.urlsplit(path)
         req_path = parsed.path
@@ -30,6 +89,79 @@ class GalleryHandler(http.server.SimpleHTTPRequestHandler):
                 (parsed.scheme, parsed.netloc, req_path, parsed.query, parsed.fragment)
             )
         return super().translate_path(path)
+
+    def _scan_dir(self, fs_path):
+        dirs, images, other_files = [], [], []
+        with os.scandir(fs_path) as it:
+            for entry in it:
+                name = entry.name
+                if entry.is_dir():
+                    dirs.append(name)
+                elif name.lower().endswith(IMG_EXTS):
+                    images.append(name)
+                else:
+                    other_files.append(name)
+        dirs.sort(key=natural_key)
+        images.sort(key=natural_key)
+        other_files.sort(key=natural_key)
+        return dirs, images, other_files
+
+    def _send_bytes(self, data, content_type, cache_control="no-store"):
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+
+        if parsed.path == "/__list__":
+            qs = urllib.parse.parse_qs(parsed.query)
+            target_url = qs.get("path", ["/"])[0]
+            fs_path = self.translate_path(target_url)
+            try:
+                _, images, _ = self._scan_dir(fs_path)
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND, "Cannot list directory")
+                return
+
+            payload = json.dumps(
+                [{"name": n, "url": urllib.parse.quote(n)} for n in images]
+            ).encode("utf-8")
+            self._send_bytes(payload, "application/json", "no-store")
+            return
+
+        if parsed.path == "/__thumb__":
+            qs = urllib.parse.parse_qs(parsed.query)
+            target_url = qs.get("file", [""])[0]
+            root_dir = os.path.abspath(self.directory)
+            fs_path = os.path.abspath(self.translate_path(target_url))
+
+            if not fs_path.startswith(root_dir + os.sep) or not os.path.isfile(fs_path):
+                self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+                return
+
+            thumb_bytes = get_thumbnail_bytes(fs_path)
+            if thumb_bytes is not None:
+                self._send_bytes(thumb_bytes, "image/jpeg", "public, max-age=3600")
+                return
+
+            # Fallback if cv2 is unavailable: serve original file
+            self.path = target_url
+            super().do_GET()
+            return
+
+        super().do_GET()
+
+    def end_headers(self):
+        if self.path.lower().endswith(IMG_EXTS):
+            self.send_header("Cache-Control", "public, max-age=3600")
+        super().end_headers()
 
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
@@ -49,7 +181,6 @@ class GalleryHandler(http.server.SimpleHTTPRequestHandler):
         root_dir = os.path.abspath(self.directory)
         target_dir = os.path.abspath(self.translate_path(target_url_path))
 
-        # Safety check: never clear the root directory or anything outside it
         if target_dir == root_dir or not target_dir.startswith(root_dir + os.sep):
             self.send_error(HTTPStatus.FORBIDDEN, "Cannot clear root folder")
             return
@@ -59,45 +190,28 @@ class GalleryHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         try:
-            for entry in os.listdir(target_dir):
-                entry_path = os.path.join(target_dir, entry)
-                if os.path.isdir(entry_path) and not os.path.islink(entry_path):
-                    shutil.rmtree(entry_path)
-                else:
-                    os.unlink(entry_path)
+            with os.scandir(target_dir) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        shutil.rmtree(entry.path)
+                    else:
+                        os.unlink(entry.path)
+            _thumb_cache.clear()
         except OSError as e:
             self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, f"Clear failed: {e}")
             return
 
-        resp = json.dumps({"ok": True}).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(resp)))
-        self.end_headers()
-        self.wfile.write(resp)
+        self._send_bytes(b'{"ok":true}', "application/json", "no-store")
 
     def list_directory(self, path):
         try:
-            entries = os.listdir(path)
+            dirs, images, other_files = self._scan_dir(path)
         except OSError:
             self.send_error(HTTPStatus.NOT_FOUND, "Cannot list directory")
             return None
 
-        dirs, images, other_files = [], [], []
-        for name in entries:
-            full_path = os.path.join(path, name)
-            if os.path.isdir(full_path):
-                dirs.append(name)
-            elif name.lower().endswith(IMG_EXTS):
-                images.append(name)
-            else:
-                other_files.append(name)
-
-        dirs.sort(key=natural_key)
-        images.sort(key=natural_key)
-        other_files.sort(key=natural_key)
-
-        rel_path = urllib.parse.unquote(self.path)
+        parsed_req = urllib.parse.urlsplit(self.path)
+        rel_path = urllib.parse.unquote(parsed_req.path)
         title = html.escape(f"Index of {rel_path}")
 
         nav_links = []
@@ -143,217 +257,5 @@ class GalleryHandler(http.server.SimpleHTTPRequestHandler):
   .main-stage {{ flex: 1; min-height: 0; width: 100%; display: flex; align-items: center; justify-content: center; }}
   #preview {{ max-width: 96vw; max-height: 100%; object-fit: contain; border: 1px solid #333; background: #000; }}
 
-  .controls {{ margin: 6px 0; display: flex; align-items: center; gap: 14px; font-size: 14px; flex-shrink: 0; }}
-  button {{ background: #2a2a2a; color: #fff; border: 1px solid #555; padding: 5px 12px; border-radius: 4px; cursor: pointer; font-family: monospace; }}
-  button:hover {{ background: #3d3d3d; }}
-  button.danger {{ background: #7f1d1d; border-color: #ef4444; color: #fecaca; padding: 4px 10px; font-size: 12px; }}
-  button.danger:hover {{ background: #991b1b; }}
-  #info {{ color: #ffd54f; }}
-
-  /* Bottom Thumbnail Filmstrip */
-  #thumb-strip {{
-    width: 100%;
-    height: 76px;
-    background: #181818;
-    border-top: 1px solid #333;
-    padding: 6px 8px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    overflow-x: auto;
-    overflow-y: hidden;
-    flex-shrink: 0;
-    scrollbar-width: thin;
-    scrollbar-color: #555 #181818;
-  }}
-  .thumb-item {{
-    position: relative;
-    height: 58px;
-    min-width: 84px;
-    max-width: 84px;
-    border: 2px solid #333;
-    border-radius: 4px;
-    overflow: hidden;
-    cursor: pointer;
-    background: #000;
-    flex-shrink: 0;
-    opacity: 0.65;
-    transition: opacity 0.12s, border-color 0.12s;
-  }}
-  .thumb-item:hover {{ opacity: 0.95; border-color: #888; }}
-  .thumb-item.active {{ opacity: 1; border-color: #ffd54f; box-shadow: 0 0 6px rgba(255, 213, 79, 0.5); }}
-  .thumb-item img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
-  .thumb-num {{
-    position: absolute;
-    bottom: 1px;
-    right: 3px;
-    background: rgba(0, 0, 0, 0.75);
-    color: #fff;
-    font-size: 10px;
-    padding: 0 3px;
-    border-radius: 2px;
-    pointer-events: none;
-  }}
-</style>
-</head>
-<body>
-  <header>
-    <div class="topbar">
-      <div class="path">{title}</div>
-      {clear_btn_html}
-    </div>
-    <div class="links">{''.join(nav_links)}</div>
-  </header>
-  <div id="viewer">
-    <div class="main-stage">
-      <img id="preview" src="" alt="">
-    </div>
-    <div class="controls">
-      <button onclick="step(-1)">◀ Prev (←)</button>
-      <span id="info"></span>
-      <button onclick="step(1)">Next (→) ▶</button>
-    </div>
-    <div id="thumb-strip"></div>
-  </div>
-<script>
-  const images = {img_data};
-  const baseKey = "gallery_" + window.location.pathname;
-  const idxKey = baseKey + "_idx";
-  const scrollKey = baseKey + "_scroll";
-
-  let idx = parseInt(sessionStorage.getItem(idxKey) || "0", 10);
-  if (isNaN(idx) || idx < 0) idx = 0;
-
-  let isHoveringStrip = false;
-  const stripEl = document.getElementById("thumb-strip");
-
-  function buildThumbnails() {{
-    const frag = document.createDocumentFragment();
-    images.forEach((item, i) => {{
-      const box = document.createElement("div");
-      box.className = "thumb-item";
-      box.dataset.index = i;
-      box.title = item.name;
-      box.onclick = () => show(i, true);
-
-      const img = document.createElement("img");
-      img.src = item.url;
-      img.loading = "lazy";
-      img.decoding = "async";
-      img.alt = item.name;
-
-      const badge = document.createElement("span");
-      badge.className = "thumb-num";
-      badge.textContent = i + 1;
-
-      box.appendChild(img);
-      box.appendChild(badge);
-      frag.appendChild(box);
-    }});
-    stripEl.appendChild(frag);
-  }}
-
-  function show(i, centerThumb = true) {{
-    if (!images.length) return;
-    idx = (i + images.length) % images.length;
-    sessionStorage.setItem(idxKey, idx);
-
-    document.getElementById("preview").src = images[idx].url;
-    document.getElementById("info").textContent = `[ ${{idx + 1}} / ${{images.length}} ]  ${{images[idx].name}}`;
-
-    const prevActive = stripEl.querySelector(".thumb-item.active");
-    if (prevActive) prevActive.classList.remove("active");
-
-    const currThumb = stripEl.children[idx];
-    if (currThumb) {{
-      currThumb.classList.add("active");
-      if (centerThumb) {{
-        currThumb.scrollIntoView({{ behavior: "smooth", inline: "center", block: "nearest" }});
-      }}
-    }}
-  }}
-
-  function step(delta) {{
-    show(idx + delta, true);
-  }}
-
-  async function clearFolder() {{
-    const folderName = decodeURIComponent(window.location.pathname);
-    if (!confirm(`Delete all files inside "${{folderName}}"? (The folder itself will stay)`)) return;
-
-    try {{
-      const res = await fetch("/__clear_folder__", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ path: window.location.pathname }})
-      }});
-      if (res.ok) {{
-        sessionStorage.removeItem(idxKey);
-        sessionStorage.removeItem(scrollKey);
-        window.location.reload();
-      }} else {{
-        alert("Failed to clear content: " + (await res.text()));
-      }}
-    }} catch (err) {{
-      alert("Error clearing content: " + err);
-    }}
-  }}
-
-  stripEl.addEventListener("wheel", (e) => {{
-    if (e.deltaY !== 0) {{
-      e.preventDefault();
-      stripEl.scrollLeft += e.deltaY * 1.5;
-    }}
-  }}, {{ passive: false }});
-
-  stripEl.addEventListener("mouseenter", () => {{ isHoveringStrip = true; }});
-  stripEl.addEventListener("mouseleave", () => {{ isHoveringStrip = false; }});
-
-  if (images.length > 0) {{
-    document.getElementById("viewer").style.display = "flex";
-    buildThumbnails();
-    show(Math.min(idx, images.length - 1), false);
-
-    const savedScroll = parseInt(sessionStorage.getItem(scrollKey) || "-1", 10);
-    if (!isNaN(savedScroll) && savedScroll >= 0) {{
-      stripEl.scrollLeft = savedScroll;
-    }} else if (stripEl.children[idx]) {{
-      stripEl.children[idx].scrollIntoView({{ inline: "center", block: "nearest" }});
-    }}
-  }}
-
-  setInterval(() => {{
-    if (isHoveringStrip) return;
-    sessionStorage.setItem(idxKey, idx);
-    sessionStorage.setItem(scrollKey, stripEl.scrollLeft);
-    window.location.reload();
-  }}, {AUTO_RELOAD_MS});
-
-  document.addEventListener("keydown", (e) => {{
-    if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") step(1);
-    else if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") step(-1);
-    else if (e.key === "Home") show(0, true);
-    else if (e.key === "End") show(images.length - 1, true);
-    else if (e.key === "Backspace" && "{rel_path}" !== "/") window.location.href = "../";
-  }});
-</script>
-</body>
-</html>"""
-
-        encoded = page.encode("utf-8", "surrogateescape")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        return io.BytesIO(encoded)
-
-
-class ReusableTCPServer(socketserver.TCPServer):
-    allow_reuse_address = True
-
-
-if __name__ == "__main__":
-    with ReusableTCPServer(("0.0.0.0", PORT), GalleryHandler) as httpd:
-        print(f"Serving UI on http://0.0.0.0:{PORT}/")
-        httpd.serve_forever()
+  .controls {{ margin: 6px 0; display: flex; align-items: center; gap: 12px; font-size: 13px; flex-shrink: 0; flex-wrap: wrap; justify-content: center; }}
+  button {{ background: #2a2a2a; color: #fff; border: 1px solid #555; padding: 5px 10px; border-radius: 4px; cursor: pointer; font-family: monospace
