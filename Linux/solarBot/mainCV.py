@@ -132,13 +132,14 @@ if os.path.exists(YOLO_LINE_MODEL_PATH):
 
 def ai_layer(masked_edges, raw_img, roi_mask=None):
     """
-    Resizes YOLOv8-seg probability mask smoothly to (w, h) with zero coordinate shift.
+    Keeps strict conf=0.55 + roi_mask (zero background/brush bleed) while using
+    letterbox-aligned masks.data for an exact fit over the white tape.
     """
     h, w = masked_edges.shape[:2]
     ai_flags = {"ai_mode": "FALLBACK_FILTER"}
 
     if yolo_line_model is not None:
-        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.25, verbose=False)
+        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.55, verbose=False)
         res = results[0]
         if res.masks is not None and len(res.masks.data) > 0:
             prob_map = np.zeros((h, w), dtype=np.float32)
@@ -146,18 +147,22 @@ def ai_layer(masked_edges, raw_img, roi_mask=None):
                 resized_m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
                 prob_map = np.maximum(prob_map, resized_m)
 
-            # Smooth threshold turns soft probability edges into a clean, solid white ribbon
-            clean_mask = np.where(prob_map > 0.45, 255, 0).astype(np.uint8)
+            clean_mask = np.where(prob_map > 0.50, 255, 0).astype(np.uint8)
 
-            # Remove tiny isolated speckles while keeping the full border tape intact
+            if roi_mask is not None:
+                clean_mask = cv2.bitwise_and(clean_mask, clean_mask, mask=roi_mask)
+
+            # Keep only true long border strips (wipe any small isolated blobs)
             num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(clean_mask, connectivity=8)
             filtered_mask = np.zeros_like(clean_mask)
             for lbl in range(1, num_labels):
                 area = stats[lbl, cv2.CC_STAT_AREA]
-                if area >= 250:
+                box_w = stats[lbl, cv2.CC_STAT_WIDTH]
+                box_h = stats[lbl, cv2.CC_STAT_HEIGHT]
+                if area >= 400 and (box_h >= 70 or box_w >= int(w * 0.45)):
                     filtered_mask[labels == lbl] = 255
 
-            ai_flags["ai_mode"] = "YOLOv8_SEG_ALIGNED"
+            ai_flags["ai_mode"] = "YOLOv8_SEG_CLEAN"
             return filtered_mask, ai_flags
 
     return masked_edges, ai_flags
