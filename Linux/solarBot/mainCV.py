@@ -132,40 +132,44 @@ if os.path.exists(YOLO_LINE_MODEL_PATH):
 
 def ai_layer(masked_edges, raw_img, roi_mask=None):
     """
-    Keeps strict conf=0.55 + roi_mask (zero background/brush bleed) while using
-    letterbox-aligned masks.data for an exact fit over the white tape.
+    Pure OpenCV White-Tape Filter: isolates bright white tape on dark blue moon floor
+    with zero YOLO hallucinations or missing top segments.
     """
     h, w = masked_edges.shape[:2]
-    ai_flags = {"ai_mode": "FALLBACK_FILTER"}
 
-    if yolo_line_model is not None:
-        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.55, verbose=False)
-        res = results[0]
-        if res.masks is not None and len(res.masks.data) > 0:
-            prob_map = np.zeros((h, w), dtype=np.float32)
-            for m in res.masks.data.cpu().numpy():
-                resized_m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
-                prob_map = np.maximum(prob_map, resized_m)
+    # 1. Convert to LAB color space: L = brightness, A/B = color tint (128 = pure neutral gray/white)
+    lab = cv2.cvtColor(raw_img, cv2.COLOR_BGR2LAB)
+    L, A, B = cv2.split(lab)
 
-            clean_mask = np.where(prob_map > 0.50, 255, 0).astype(np.uint8)
+    # Keep bright pixels (L > 155) that are neutral white (|A-128| < 18 and |B-128| < 18)
+    white_mask = (
+        (L > 155) &
+        (np.abs(A.astype(np.int16) - 128) < 18) &
+        (np.abs(B.astype(np.int16) - 128) < 18)
+    ).astype(np.uint8) * 255
 
-            if roi_mask is not None:
-                clean_mask = cv2.bitwise_and(clean_mask, clean_mask, mask=roi_mask)
+    # 2. Clip strictly inside your 71 cm ROI corridor
+    if roi_mask is not None:
+        white_mask = cv2.bitwise_and(white_mask, white_mask, mask=roi_mask)
 
-            # Keep only true long border strips (wipe any small isolated blobs)
-            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(clean_mask, connectivity=8)
-            filtered_mask = np.zeros_like(clean_mask)
-            for lbl in range(1, num_labels):
-                area = stats[lbl, cv2.CC_STAT_AREA]
-                box_w = stats[lbl, cv2.CC_STAT_WIDTH]
-                box_h = stats[lbl, cv2.CC_STAT_HEIGHT]
-                if area >= 400 and (box_h >= 70 or box_w >= int(w * 0.45)):
-                    filtered_mask[labels == lbl] = 255
+    # 3. Close small vertical/horizontal breaks along the tape
+    v_close = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 21))
+    h_close = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 3))
+    white_mask = cv2.bitwise_or(
+        cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, v_close),
+        cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, h_close),
+    )
 
-            ai_flags["ai_mode"] = "YOLOv8_SEG_CLEAN"
-            return filtered_mask, ai_flags
+    # 4. Wipe small isolated glare speckles (keep only real continuous border lines)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(white_mask, connectivity=8)
+    clean_mask = np.zeros_like(white_mask)
+    for lbl in range(1, num_labels):
+        area = stats[lbl, cv2.CC_STAT_AREA]
+        span = max(stats[lbl, cv2.CC_STAT_WIDTH], stats[lbl, cv2.CC_STAT_HEIGHT])
+        if area >= 150 and span >= 35:
+            clean_mask[labels == lbl] = 255
 
-    return masked_edges, ai_flags
+    return clean_mask, {"ai_mode": "LAB_WHITE_FILTER"}
 
 # ==========================================================
 # PROCESS & TRACE PIPELINE
