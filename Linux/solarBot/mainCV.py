@@ -307,8 +307,14 @@ def process_and_trace():
 
                 # Continuity check against previous valid point below it
                 if prev_calibrated_px is not None and abs(calibrated_px - prev_calibrated_px) > MAX_OFFSET_JUMP_PX:
-                    print(f"  [Left  {cm_key:2d}cm] Y={target_y:3d} | REJECTED jump ({calibrated_px:+4d}px vs prev {prev_calibrated_px:+4d}px)")
-                    continue
+                    if len(offsets_by_cm) == 1:
+                        # Discard single stray brush edge at 5cm and re-anchor on the real tape
+                        offsets_by_cm.clear()
+                        x_cm_by_y_cm.clear()
+                        detected_points.clear()
+                    else:
+                        print(f"  [Left  {cm_key:2d}cm] Y={target_y:3d} | REJECTED jump ({calibrated_px:+4d}px vs prev {prev_calibrated_px:+4d}px)")
+                        continue
 
                 # Convert pixel offset at this row into real-world cm (71.0 cm full panel width)
                 x_cm = round((calibrated_px / lane_width_px) * BRUSH_WIDTH_CM, 2)
