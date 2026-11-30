@@ -1,0 +1,24 @@
+2026-11-28 13:38:18.668 [info] [node-compile-cache] main: packaged cache inactive (status: missing, configured: /usr/share/code/resources/app/node-compile-cache/main, active: none)
+2026-11-28 13:38:18.668 [error] Error: Unable to retrieve mac address (unexpected format)
+    at QD (file:///usr/share/code/resources/app/out/mainImpl.js:72:3446)
+    at yV (file:///usr/share/code/resources/app/out/mainImpl.js:72:3770)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///usr/share/code/resources/app/out/mainImpl.js:72:3689
+    at async RU (file:///usr/share/code/resources/app/out/mainImpl.js:273:99014)
+    at async TU (file:///usr/share/code/resources/app/out/mainImpl.js:273:99359)
+    at async Promise.all (index 0)
+    at async Ca.startup (file:///usr/share/code/resources/app/out/mainImpl.js:334:13336)
+    at async MR.startup (file:///usr/share/code/resources/app/out/mainImpl.js:365:57140)
+2026-11-28 13:38:18.698 [info] StorageMainService: creating application shared storage
+2026-11-28 13:38:19.166 [info] [shared storage] Creating shared storage database at '/home/user/.vscode-shared/sharedStorage/state.vscdb' (wasCreated: false)
+2026-11-28 13:38:19.166 [info] [shared storage] Initializing fallback application storage (path: /home/user/Desktop/SolarBotV2/~/.vscode-root/User/globalStorage/state.vscdb)
+2026-11-28 13:38:19.291 [info] [shared storage] Fallback application storage initialized with 3 items
+2026-11-28 13:38:23.501 [info] update#setState idle
+2026-11-28 13:38:23.616 [info] AgentHostProcessManager: agent host started
+2026-11-28 13:38:23.792 [error] [AgentHost:stderr] [8876:1128/133823.777430:ERROR:net/base/address_tracker_linux.cc:454] Unexpected shutdown of NETLINK socket.
+[8876:1128/133823.779106:ERROR:net/base/address_tracker_linux.cc:454] Unexpected shutdown of NETLINK socket.
+
+2026-11-28 13:38:27.950 [error] [AgentHost:stderr] (node:8876) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+(Use `exe --trace-deprecation ...` to show where the warning was created)
+
+2026-11-28 13:38:35.976 [info] Extension host with pid 8946 exited with code: 0, signal: unknown.

@@ -1,0 +1,5 @@
+path: /home/user/Desktop/SolarBotV2/Linux/solarBot/moon_ds
+train: images/train
+val: images/train
+names:
+  0: panel_border

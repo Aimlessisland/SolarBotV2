@@ -1,0 +1,123 @@
+{
+    "telemetry.sqmId": "",
+    "telemetry.machineId": "672b3be6-7b94-4b29-ae39-837bc50b9f92",
+    "telemetry.devDeviceId": "1e3f5674-8260-4995-8a93-0725d8f32e67",
+    "backupWorkspaces": {
+        "workspaces": [],
+        "folders": [],
+        "emptyWindows": [
+            {
+                "backupFolder": "1795873099312"
+            }
+        ]
+    },
+    "windowControlHeight": 35,
+    "profileAssociations": {
+        "workspaces": {},
+        "emptyWindows": {
+            "1795873099312": "__default__profile__"
+        }
+    },
+    "theme": "vs-dark",
+    "themeBackground": "#1f1f1f",
+    "windowSplash": {
+        "zoomLevel": 0,
+        "baseTheme": "vs-dark",
+        "colorInfo": {
+            "foreground": "#cccccc",
+            "background": "#1f1f1f",
+            "editorBackground": "#1f1f1f",
+            "titleBarBackground": "#181818",
+            "titleBarInactiveBackground": "#1f1f1f",
+            "titleBarBorder": "#2b2b2b",
+            "activityBarBackground": "#181818",
+            "activityBarBorder": "#2b2b2b",
+            "modernActivityBarBackground": "#181818",
+            "modernActivityBarInactiveBackground": "#181818",
+            "modernActivityBarBorder": "#333333",
+            "modernPanelBorder": "#333333",
+            "modernUIShellBackground": "#181818",
+            "modernUIInactiveShellBackground": "#1f1f1f",
+            "sideBarBackground": "#181818",
+            "sideBarBorder": "#2b2b2b",
+            "panelBackground": "#181818",
+            "editorGroupBorder": "rgba(255, 255, 255, 0.09)",
+            "editorBorder": "#333333",
+            "surfaceBackground": "#181818",
+            "surfaceBorder": "#333333",
+            "agentsPanelBackground": "#181818",
+            "agentsPanelBorder": "rgba(204, 204, 204, 0.15)",
+            "statusBarBackground": "#181818",
+            "statusBarBorder": "#2b2b2b",
+            "statusBarNoFolderBackground": "#1f1f1f"
+        },
+        "layoutInfo": {
+            "sideBarSide": "left",
+            "editorPartMinWidth": 220,
+            "titleBarHeight": 35,
+            "activityBarWidth": 48,
+            "sideBarWidth": 0,
+            "auxiliaryBarWidth": 300,
+            "statusBarHeight": 28,
+            "windowBorder": false,
+            "modernUI": true,
+            "modernUICompact": false,
+            "panelSpacing": 4,
+            "partBounds": {
+                "activityBar": {
+                    "top": 35,
+                    "left": 4,
+                    "width": 44,
+                    "height": 706,
+                    "cornerRadius": 8,
+                    "outerEdges": {
+                        "left": true,
+                        "right": false,
+                        "top": true,
+                        "bottom": true
+                    }
+                },
+                "auxiliaryBar": {
+                    "top": 35,
+                    "left": 904,
+                    "width": 292,
+                    "height": 706,
+                    "cornerRadius": 8,
+                    "outerEdges": {
+                        "left": false,
+                        "right": true,
+                        "top": true,
+                        "bottom": true
+                    }
+                },
+                "editor": {
+                    "top": 35,
+                    "left": 52,
+                    "width": 848,
+                    "height": 706,
+                    "cornerRadius": 8,
+                    "outerEdges": {
+                        "left": false,
+                        "right": false,
+                        "top": true,
+                        "bottom": true
+                    }
+                }
+            }
+        }
+    },
+    "windowsState": {
+        "lastActiveWindow": {
+            "backupPath": "/home/user/Desktop/SolarBotV2/~/.vscode-root/Backups/1795873099312",
+            "uiState": {
+                "mode": 1,
+                "x": 40,
+                "y": 27,
+                "width": 1200,
+                "height": 773,
+                "alwaysOnTop": false
+            }
+        },
+        "openedWindows": []
+    }
+}
