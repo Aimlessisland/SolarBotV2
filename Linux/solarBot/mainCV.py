@@ -132,9 +132,9 @@ if os.path.exists(YOLO_LINE_MODEL_PATH):
 
 def ai_layer(masked_edges, raw_img, roi_mask=None):
     """
-    Sharp Line-Shield Moon Blackout (Touches ONLY ai_layer):
-    - Runs inference at imgsz=640 (2x sharper mask grid than 320) so it hugs the tape cleanly.
-    - Clips strictly inside roi_mask so it never bleeds past the left border.
+    Line-Shield Moon Blackout (Matched to imgsz=320 ONNX model):
+    - Uses imgsz=320 (exact ONNX input size) with conf=0.15 so the entire tape is caught.
+    - Bridges diagonal gaps in the AI mask before shielding so the middle left line is never erased.
     """
     # Uncomment the line below to turn AI completely OFF anytime:
     # return masked_edges, {"ai_mode": "OFF"}
@@ -143,17 +143,21 @@ def ai_layer(masked_edges, raw_img, roi_mask=None):
     ai_flags = {"ai_mode": "PURE_OPENCV_FALLBACK"}
 
     if yolo_line_model is not None:
-        results = yolo_line_model.predict(raw_img, imgsz=640, conf=0.25, verbose=False)
+        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.15, verbose=False)
         res = results[0]
 
         if res.masks is not None and len(res.masks.data) > 0:
             line_shield = np.zeros((h, w), dtype=np.uint8)
             for m in res.masks.data.cpu().numpy():
                 resized_m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
-                line_shield[resized_m > 0.50] = 255
+                line_shield[resized_m > 0.30] = 255
 
-            # Tight 11px pad keeps both Canny tape edges safe without spilling past the left border
-            shield_pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+            # Bridge any gap along the diagonal tape (e.g. 25cm..50cm) so the shield stays continuous
+            bridge_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45))
+            line_shield = cv2.morphologyEx(line_shield, cv2.MORPH_CLOSE, bridge_kernel)
+
+            # Pad around the tape so both Canny edges stay untouched
+            shield_pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
             line_shield = cv2.dilate(line_shield, shield_pad, iterations=1)
 
             if roi_mask is not None:
@@ -167,7 +171,7 @@ def ai_layer(masked_edges, raw_img, roi_mask=None):
                 print(f"[AI LINE SHIELD] Protected Box=({x1},{y1})->({x2},{y2}) | Shield={kept_px}px | Moon Noise Wiped={wiped_px} edge-px")
 
                 cleaned_edges = cv2.bitwise_and(masked_edges, line_shield)
-                ai_flags["ai_mode"] = "YOLOv8_LINE_SHIELD_640"
+                ai_flags["ai_mode"] = "YOLOv8_LINE_SHIELD_320"
                 return cleaned_edges, ai_flags
 
     return masked_edges, ai_flags
