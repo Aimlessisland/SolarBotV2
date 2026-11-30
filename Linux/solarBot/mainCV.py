@@ -132,44 +132,40 @@ if os.path.exists(YOLO_LINE_MODEL_PATH):
 
 def ai_layer(masked_edges, raw_img, roi_mask=None):
     """
-    Pure OpenCV White-Tape Filter: isolates bright white tape on dark blue moon floor
-    with zero YOLO hallucinations or missing top segments.
+    Moon-Floor Blackout Layer (Currently commented out — uncomment to demo):
+    - AI locates the white stripe so it knows where NOT to paint.
+    - AI paints black (0) over the entire moon surface outside the white stripe.
+    - Your original Canny white line stays 100% untouched.
     """
+    # INSTANT OFF-SWITCH: Comment out this line when you want to activate the Moon Blackout demo
+    return masked_edges, {"ai_mode": "OFF"}
+
     h, w = masked_edges.shape[:2]
+    ai_flags = {"ai_mode": "PURE_OPENCV"}
 
-    # 1. Convert to LAB color space: L = brightness, A/B = color tint (128 = pure neutral gray/white)
-    lab = cv2.cvtColor(raw_img, cv2.COLOR_BGR2LAB)
-    L, A, B = cv2.split(lab)
+    if yolo_line_model is not None:
+        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.35, verbose=False)
+        res = results[0]
+        if res.masks is not None and len(res.masks.data) > 0:
+            # 1. Where the white line is (AI tells us where NOT to paint black)
+            line_area = np.zeros((h, w), dtype=np.uint8)
+            for m in res.masks.data.cpu().numpy():
+                resized_m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+                line_area[resized_m > 0.45] = 255
 
-    # Keep bright pixels (L > 155) that are neutral white (|A-128| < 18 and |B-128| < 18)
-    white_mask = (
-        (L > 155) &
-        (np.abs(A.astype(np.int16) - 128) < 18) &
-        (np.abs(B.astype(np.int16) - 128) < 18)
-    ).astype(np.uint8) * 255
+            # Pad slightly around the white line so we never accidentally paint over its edges
+            pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+            line_area = cv2.dilate(line_area, pad, iterations=1)
 
-    # 2. Clip strictly inside your 71 cm ROI corridor
-    if roi_mask is not None:
-        white_mask = cv2.bitwise_and(white_mask, white_mask, mask=roi_mask)
+            # 2. Everything else is the moon surface -> draw black (0) over it
+            moon_surface = cv2.bitwise_not(line_area)
+            cleaned_edges = masked_edges.copy()
+            cleaned_edges[moon_surface > 0] = 0
 
-    # 3. Close small vertical/horizontal breaks along the tape
-    v_close = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 21))
-    h_close = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 3))
-    white_mask = cv2.bitwise_or(
-        cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, v_close),
-        cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, h_close),
-    )
+            ai_flags["ai_mode"] = "YOLOv8_MOON_BLACKOUT"
+            return cleaned_edges, ai_flags
 
-    # 4. Wipe small isolated glare speckles (keep only real continuous border lines)
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(white_mask, connectivity=8)
-    clean_mask = np.zeros_like(white_mask)
-    for lbl in range(1, num_labels):
-        area = stats[lbl, cv2.CC_STAT_AREA]
-        span = max(stats[lbl, cv2.CC_STAT_WIDTH], stats[lbl, cv2.CC_STAT_HEIGHT])
-        if area >= 150 and span >= 35:
-            clean_mask[labels == lbl] = 255
-
-    return clean_mask, {"ai_mode": "LAB_WHITE_FILTER"}
+    return masked_edges, ai_flags
 
 # ==========================================================
 # PROCESS & TRACE PIPELINE
