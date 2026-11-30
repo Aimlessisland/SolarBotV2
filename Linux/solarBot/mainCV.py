@@ -592,10 +592,10 @@ def decide_movement(telem):
     global blind_approach_steps, front_guide_steps, corner_state, corner_rotate_steps
 
     # --- Calibrated Safe Lane Range (Matches 5cm=+45px .. 50cm=+60px ideal profile) ---
-    SAFE_LANE_MIN = 45.0            # Inner safe cruising limit (45 px)
+    SAFE_LANE_MIN = 20.0            # Inner safe cruising limit (20 px)
     SAFE_LANE_MAX = 65.0            # Outer safe cruising limit (65 px)
-    TARGET_OFFSET = 55.0            # Midpoint of [45px .. 65px]
-    IDEAL_CRUISE_ANGLE = 2.0        # Natural perspective slope when centered (+45px near -> +60px far)
+    TARGET_OFFSET = 42.0            # Midpoint of [20px .. 65px]
+    IDEAL_CRUISE_ANGLE = 6.5        # Natural perspective slope when centered (+45px near -> +60px far)
     STOP_EDGE_CM = 10.0             # Trigger corner sequence when front edge <= 10.0 cm
     SAFE_ROTATE_CLEARANCE_CM = 13.5 # Minimum front edge distance required BEFORE rotating
     ROTATE_HANDOFF_MAX_DEG = 15.0   # Hand off to active NORMAL lane steering once within ±15 deg
@@ -712,7 +712,7 @@ def decide_movement(telem):
         return "M2 300", False
 
     # ----------------------------------------------------------
-    # PRIORITY 1A: ACTIVE CONTINUOUS LANE-KEEPING (TARGET 45..65px & +2.0 DEG)
+    # PRIORITY 1A: ACTIVE CONTINUOUS LANE-KEEPING (TARGET 20..65px & +6.5 DEG)
     # ----------------------------------------------------------
     if (has_far_left or valid_count >= 4) and valid_count >= 4:
         blind_approach_steps = 0
@@ -723,41 +723,41 @@ def decide_movement(telem):
         lane_error = (near_offset - TARGET_OFFSET) if near_offset is not None else 0.0
         cur_angle = angle_deg if angle_deg is not None else IDEAL_CRUISE_ANGLE
 
-        # Relative angle compared to ideal straight-cruise perspective (+2.0 deg)
+        # Relative angle compared to ideal straight-cruise perspective (+6.5 deg)
         rel_angle = cur_angle - IDEAL_CRUISE_ANGLE
 
         # Project where near_offset will land after 1 forward M1 step (~10 cm ahead)
         projected_offset = (near_offset + (rel_angle * 2.5)) if near_offset is not None else TARGET_OFFSET
-        will_land_in_band = (SAFE_LANE_MIN <= projected_offset <= SAFE_LANE_MAX) and (abs(rel_angle) <= 4.0)
+        will_land_in_band = (SAFE_LANE_MIN <= projected_offset <= SAFE_LANE_MAX) and (abs(rel_angle) <= 5.5)
 
-        # Desired heading angle to smoothly glide back onto 55 px (45..65 px band)
+        # Desired heading angle to smoothly glide back onto 42 px (20..65 px band)
         desired_angle = IDEAL_CRUISE_ANGLE + max(-7.0, min(7.0, -lane_error * 0.35))
         angle_diff = cur_angle - desired_angle
 
         in_safe_band = (near_offset is None) or (SAFE_LANE_MIN <= near_offset <= SAFE_LANE_MAX)
         print(
-            f"[LANE CHECK] Offset={near_offset}px (In45..65={in_safe_band}) | "
+            f"[LANE CHECK] Offset={near_offset}px (In20..65={in_safe_band}) | "
             f"Angle={angle_display} (Desired={desired_angle:+.1f} deg, Diff={angle_diff:+.1f} deg) | Projected={projected_offset:.1f}px"
         )
 
-        # 1. Inside 45..65 px and aligned with ideal cruise angle -> Step Forward!
-        if in_safe_band and abs(rel_angle) <= 2.5:
+        # 1. Inside 20..65 px and aligned within ±4.5 deg of straight (+6.5 deg) -> Step Forward!
+        if in_safe_band and abs(rel_angle) <= 4.5:
             print(f"[PRIORITY 1] Inside Safe Lane ({SAFE_LANE_MIN}..{SAFE_LANE_MAX}px) & Straight -> Step Forward (M1 {STEP_DURATION})")
             return f"M1 {STEP_DURATION}", False
 
-        # 2. Outside 45..65 px, BUT nose is already pointed back into the band -> Step Forward to glide in!
+        # 2. Outside 20..65 px, BUT nose is already pointed back into the band -> Step Forward to glide in!
         if will_land_in_band:
-            print(f"[PRIORITY 1 - GLIDE IN] Angled toward 45..65px band ({cur_angle:+.1f} deg) -> Step Forward (M1 {STEP_DURATION})")
+            print(f"[PRIORITY 1 - GLIDE IN] Angled toward 20..65px band ({cur_angle:+.1f} deg) -> Step Forward (M1 {STEP_DURATION})")
             return f"M1 {STEP_DURATION}", False
 
-        # 3. Actively steer M4 (Right) or M3 (Left) on every move to keep line in 45..65 px!
-        if abs(angle_diff) > 2.2:
-            turn_ticks = HARD_TURN_DURATION if (abs(angle_diff) > 6.5 or abs(lane_error) > 20.0) else MICRO_TURN_DURATION
+        # 3. Actively steer M4 (Right) or M3 (Left) only when angle error exceeds 4.5 deg
+        if abs(angle_diff) > 4.5:
+            turn_ticks = HARD_TURN_DURATION if (abs(angle_diff) > 9.0 or abs(lane_error) > 25.0) else MICRO_TURN_DURATION
             if angle_diff > 0:
-                print(f"[PRIORITY 1 - SELF-CORRECT] Steer Right toward 45..65px (Diff={angle_diff:+.1f} deg) -> M4 {turn_ticks}")
+                print(f"[PRIORITY 1 - SELF-CORRECT] Steer Right toward 20..65px (Diff={angle_diff:+.1f} deg) -> M4 {turn_ticks}")
                 return f"M4 {turn_ticks}", False
             else:
-                print(f"[PRIORITY 1 - SELF-CORRECT] Steer Left toward 45..65px (Diff={angle_diff:+.1f} deg) -> M3 {turn_ticks}")
+                print(f"[PRIORITY 1 - SELF-CORRECT] Steer Left toward 20..65px (Diff={angle_diff:+.1f} deg) -> M3 {turn_ticks}")
                 return f"M3 {turn_ticks}", False
         else:
             print(f"[PRIORITY 1] On intercept course ({cur_angle:+.1f} deg) -> Step Forward (M1 {STEP_DURATION})")
