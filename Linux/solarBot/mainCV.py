@@ -132,38 +132,44 @@ if os.path.exists(YOLO_LINE_MODEL_PATH):
 
 def ai_layer(masked_edges, raw_img, roi_mask=None):
     """
-    Moon-Floor Blackout Layer (Currently commented out — uncomment to demo):
-    - AI locates the white stripe so it knows where NOT to paint.
-    - AI paints black (0) over the entire moon surface outside the white stripe.
-    - Your original Canny white line stays 100% untouched.
+    Line-Shield Moon Blackout (Touches ONLY ai_layer):
+    - Uses existing trained class-0 line model to find exact line pixels & bounding box.
+    - Protects the line zone (don't touch) and paints black (0) over everything outside it.
+    - Leaves original Canny edges on the line 100% untouched.
     """
-    # INSTANT OFF-SWITCH: Comment out this line when you want to activate the Moon Blackout demo
-    return masked_edges, {"ai_mode": "OFF"}
+    # Uncomment the line below to turn AI completely OFF anytime:
+    # return masked_edges, {"ai_mode": "OFF"}
 
     h, w = masked_edges.shape[:2]
-    ai_flags = {"ai_mode": "PURE_OPENCV"}
+    ai_flags = {"ai_mode": "PURE_OPENCV_FALLBACK"}
 
     if yolo_line_model is not None:
-        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.35, verbose=False)
+        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.25, verbose=False)
         res = results[0]
+
         if res.masks is not None and len(res.masks.data) > 0:
-            # 1. Where the white line is (AI tells us where NOT to paint black)
-            line_area = np.zeros((h, w), dtype=np.uint8)
+            # 1. Combine all detected class-0 line pixels at full camera resolution
+            line_shield = np.zeros((h, w), dtype=np.uint8)
             for m in res.masks.data.cpu().numpy():
                 resized_m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
-                line_area[resized_m > 0.45] = 255
+                line_shield[resized_m > 0.35] = 255
 
-            # Pad slightly around the white line so we never accidentally paint over its edges
-            pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
-            line_area = cv2.dilate(line_area, pad, iterations=1)
+            # Pad around the detected line so both Canny edges of the tape stay protected
+            shield_pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+            line_shield = cv2.dilate(line_shield, shield_pad, iterations=1)
 
-            # 2. Everything else is the moon surface -> draw black (0) over it
-            moon_surface = cv2.bitwise_not(line_area)
-            cleaned_edges = masked_edges.copy()
-            cleaned_edges[moon_surface > 0] = 0
+            # Log exact pixel area of effect (kept vs blacked-out)
+            ys, xs = np.where(line_shield > 0)
+            if len(xs) > 0:
+                x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+                kept_px = int(np.count_nonzero(line_shield))
+                wiped_px = int(np.count_nonzero((masked_edges > 0) & (line_shield == 0)))
+                print(f"[AI LINE SHIELD] Protected Box=({x1},{y1})->({x2},{y2}) | Shield={kept_px}px | Moon Noise Wiped={wiped_px} edge-px")
 
-            ai_flags["ai_mode"] = "YOLOv8_MOON_BLACKOUT"
-            return cleaned_edges, ai_flags
+                # 2. Paint black over everything outside the line shield; keep original Canny edges inside
+                cleaned_edges = cv2.bitwise_and(masked_edges, line_shield)
+                ai_flags["ai_mode"] = "YOLOv8_LINE_SHIELD"
+                return cleaned_edges, ai_flags
 
     return masked_edges, ai_flags
 
