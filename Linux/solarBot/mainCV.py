@@ -130,11 +130,9 @@ if os.path.exists(YOLO_LINE_MODEL_PATH):
     except Exception as e:
         print(f"[AI WARNING] Line model load skipped: {e}")
 
-
 def ai_layer(masked_edges, raw_img, roi_mask=None):
     """
-    Block 1 only: Cleans rough 'moon-floor' craters & sun glare out of masked_edges
-    before leftTracking() and frontTracking() run.
+    Smooth polygon mask directly from YOLOv8-seg (NO second Canny, NO jagged pixels).
     """
     # INSTANT OFF-SWITCH: Uncomment the next line to revert to 100% pure OpenCV
     # return masked_edges, {"ai_mode": "OFF"}
@@ -142,45 +140,35 @@ def ai_layer(masked_edges, raw_img, roi_mask=None):
     h, w = masked_edges.shape[:2]
     ai_flags = {"ai_mode": "FALLBACK_FILTER"}
 
-    # ----------------------------------------------------------
-    # BLOCK 1: # --- MOON-FLOOR / GLARE LINE CLEANER ---
-    # ----------------------------------------------------------
     if yolo_line_model is not None:
-        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.40, verbose=False)
+        # Raise conf to 0.55 so faint puzzle-mat seams don't hallucinate blobs
+        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.55, verbose=False)
         res = results[0]
-        if res.masks is not None and len(res.masks.data) > 0:
-            combined_mask = np.zeros((h, w), dtype=np.uint8)
-            for m in res.masks.data.cpu().numpy():
-                resized_m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
-                combined_mask[resized_m > 0.5] = 255
+        if res.masks is not None and len(res.masks.xy) > 0:
+            clean_mask = np.zeros((h, w), dtype=np.uint8)
+            for poly in res.masks.xy:
+                if len(poly) >= 3:
+                    pts = np.round(poly).astype(np.int32).reshape((-1, 1, 2))
+                    cv2.fillPoly(clean_mask, [pts], 255)
+
             if roi_mask is not None:
-                combined_mask = cv2.bitwise_and(combined_mask, combined_mask, mask=roi_mask)
+                clean_mask = cv2.bitwise_and(clean_mask, clean_mask, mask=roi_mask)
 
-            cleaned_edges = cv2.Canny(combined_mask, 50, 150)
-            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-            cleaned_edges = cv2.dilate(cleaned_edges, kernel, iterations=1)
-            ai_flags["ai_mode"] = "YOLOv8_SEG"
-        else:
-            cleaned_edges = masked_edges
-    else:
-        # Active right now (zero dataset needed): wipes moon-floor crater dots & bridges line gaps
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(masked_edges, connectivity=8)
-        cleaned_edges = np.zeros_like(masked_edges)
-        for label_id in range(1, num_labels):
-            area = stats[label_id, cv2.CC_STAT_AREA]
-            span = max(stats[label_id, cv2.CC_STAT_WIDTH], stats[label_id, cv2.CC_STAT_HEIGHT])
-            if area >= 35 and span >= 22:
-                cleaned_edges[labels == label_id] = 255
+            # Wipe small isolated blobs/squiggles (keep only real border strips)
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(clean_mask, connectivity=8)
+            filtered_mask = np.zeros_like(clean_mask)
+            for lbl in range(1, num_labels):
+                area = stats[lbl, cv2.CC_STAT_AREA]
+                box_w = stats[lbl, cv2.CC_STAT_WIDTH]
+                box_h = stats[lbl, cv2.CC_STAT_HEIGHT]
+                # Keep long vertical side lines (tall) OR full-width front edges (wide)
+                if area >= 400 and (box_h >= 70 or box_w >= int(w * 0.45)):
+                    filtered_mask[labels == lbl] = 255
 
-        v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 19))
-        h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (19, 3))
-        cleaned_edges = cv2.bitwise_or(
-            cv2.morphologyEx(cleaned_edges, cv2.MORPH_CLOSE, v_kernel),
-            cv2.morphologyEx(cleaned_edges, cv2.MORPH_CLOSE, h_kernel),
-        )
+            ai_flags["ai_mode"] = "YOLOv8_SEG_SOLID"
+            return filtered_mask, ai_flags
 
-    return cleaned_edges, ai_flags
-
+    return masked_edges, ai_flags
 
 # ==========================================================
 # PROCESS & TRACE PIPELINE
