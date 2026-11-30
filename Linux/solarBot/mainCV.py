@@ -131,50 +131,40 @@ if os.path.exists(YOLO_LINE_MODEL_PATH):
         print(f"[AI WARNING] Line model load skipped: {e}")
 
 def ai_layer(masked_edges, raw_img, roi_mask=None):
-    """
-    Line-Shield Moon Blackout (Matched to imgsz=320 ONNX model):
-    - Uses imgsz=320 (exact ONNX input size) with conf=0.15 so the entire tape is caught.
-    - Bridges diagonal gaps in the AI mask before shielding so the middle left line is never erased.
-    """
-    # Uncomment the line below to turn AI completely OFF anytime:
+    # Uncomment line below to turn AI completely OFF anytime:
     # return masked_edges, {"ai_mode": "OFF"}
 
     h, w = masked_edges.shape[:2]
-    ai_flags = {"ai_mode": "PURE_OPENCV_FALLBACK"}
+    ai_flags = {"ai_mode": "PURE_OPENCV"}
 
+    # 1. Hard "No-Touch" Corridor along your calibrated left_curve (protects white line 5..65cm)
+    left_pts = left_curve.reshape(-1, 2)
+    left_poly = np.polyfit(left_pts[:, 1], left_pts[:, 0], 2)
+    left_corridor = np.zeros((h, w), dtype=np.uint8)
+    for y_val in range(200, h):
+        lx = int(np.polyval(left_poly, y_val))
+        left_corridor[y_val, max(0, lx - 35):min(w, lx + 135)] = 255
+
+    # 2. YOLO mask catches front/corner tape outside the left corridor
+    yolo_shield = np.zeros((h, w), dtype=np.uint8)
     if yolo_line_model is not None:
-        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.15, verbose=False)
+        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.20, verbose=False)
         res = results[0]
-
         if res.masks is not None and len(res.masks.data) > 0:
-            line_shield = np.zeros((h, w), dtype=np.uint8)
             for m in res.masks.data.cpu().numpy():
                 resized_m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
-                line_shield[resized_m > 0.30] = 255
+                yolo_shield[resized_m > 0.35] = 255
+            pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+            yolo_shield = cv2.dilate(yolo_shield, pad, iterations=1)
 
-            # Bridge any gap along the diagonal tape (e.g. 25cm..50cm) so the shield stays continuous
-            bridge_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45))
-            line_shield = cv2.morphologyEx(line_shield, cv2.MORPH_CLOSE, bridge_kernel)
+    # 3. Combine both shields -> Black out the middle moon floor, keep white line untouched
+    total_shield = cv2.bitwise_or(left_corridor, yolo_shield)
+    if roi_mask is not None:
+        total_shield = cv2.bitwise_and(total_shield, total_shield, mask=roi_mask)
 
-            # Pad around the tape so both Canny edges stay untouched
-            shield_pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
-            line_shield = cv2.dilate(line_shield, shield_pad, iterations=1)
-
-            if roi_mask is not None:
-                line_shield = cv2.bitwise_and(line_shield, line_shield, mask=roi_mask)
-
-            ys, xs = np.where(line_shield > 0)
-            if len(xs) > 0:
-                x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
-                kept_px = int(np.count_nonzero(line_shield))
-                wiped_px = int(np.count_nonzero((masked_edges > 0) & (line_shield == 0)))
-                print(f"[AI LINE SHIELD] Protected Box=({x1},{y1})->({x2},{y2}) | Shield={kept_px}px | Moon Noise Wiped={wiped_px} edge-px")
-
-                cleaned_edges = cv2.bitwise_and(masked_edges, line_shield)
-                ai_flags["ai_mode"] = "YOLOv8_LINE_SHIELD_320"
-                return cleaned_edges, ai_flags
-
-    return masked_edges, ai_flags
+    cleaned_edges = cv2.bitwise_and(masked_edges, total_shield)
+    ai_flags["ai_mode"] = "YOLOv8_CORRIDOR_SHIELD"
+    return cleaned_edges, ai_flags
 
 # ==========================================================
 # PROCESS & TRACE PIPELINE
