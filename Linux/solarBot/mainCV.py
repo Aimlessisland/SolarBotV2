@@ -132,52 +132,32 @@ if os.path.exists(YOLO_LINE_MODEL_PATH):
 
 def ai_layer(masked_edges, raw_img, roi_mask=None):
     """
-    Draws a smooth, solid white mask strictly inside the trained white tape area.
+    Resizes YOLOv8-seg probability mask smoothly to (w, h) with zero coordinate shift.
     """
     h, w = masked_edges.shape[:2]
     ai_flags = {"ai_mode": "FALLBACK_FILTER"}
 
     if yolo_line_model is not None:
-        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.55, verbose=False)
+        results = yolo_line_model.predict(raw_img, imgsz=320, conf=0.25, verbose=False)
         res = results[0]
-        if res.masks is not None and len(res.masks.xy) > 0:
-            clean_mask = np.zeros((h, w), dtype=np.uint8)
+        if res.masks is not None and len(res.masks.data) > 0:
+            prob_map = np.zeros((h, w), dtype=np.float32)
+            for m in res.masks.data.cpu().numpy():
+                resized_m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+                prob_map = np.maximum(prob_map, resized_m)
 
-            # Scale polygon coordinates properly from YOLO's 320x320 grid to full 1920x1080 image
-            orig_h, orig_w = res.masks.orig_shape
-            scale_x = (w / float(orig_w)) if orig_w != w else 1.0
-            scale_y = (h / float(orig_h)) if orig_h != h else 1.0
+            # Smooth threshold turns soft probability edges into a clean, solid white ribbon
+            clean_mask = np.where(prob_map > 0.45, 255, 0).astype(np.uint8)
 
-            for poly in res.masks.xy:
-                if len(poly) >= 3:
-                    scaled_poly = poly.copy()
-                    scaled_poly[:, 0] *= scale_x
-                    scaled_poly[:, 1] *= scale_y
-                    pts = np.round(scaled_poly).astype(np.int32).reshape((-1, 1, 2))
-                    cv2.fillPoly(clean_mask, [pts], 255)
-
-            # Smooth out 80x80 mask staircase blocks into a clean, straight ribbon
-            clean_mask = cv2.GaussianBlur(clean_mask, (25, 25), 0)
-            _, clean_mask = cv2.threshold(clean_mask, 127, 255, cv2.THRESH_BINARY)
-
-            # Slight erosion (3px) keeps the white ribbon strictly inside the tape edges
-            erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-            clean_mask = cv2.erode(clean_mask, erode_kernel, iterations=1)
-
-            if roi_mask is not None:
-                clean_mask = cv2.bitwise_and(clean_mask, clean_mask, mask=roi_mask)
-
-            # Keep only true border strips (wipe any small isolated blobs)
+            # Remove tiny isolated speckles while keeping the full border tape intact
             num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(clean_mask, connectivity=8)
             filtered_mask = np.zeros_like(clean_mask)
             for lbl in range(1, num_labels):
                 area = stats[lbl, cv2.CC_STAT_AREA]
-                box_w = stats[lbl, cv2.CC_STAT_WIDTH]
-                box_h = stats[lbl, cv2.CC_STAT_HEIGHT]
-                if area >= 500 and (box_h >= 100 or box_w >= int(w * 0.45)):
+                if area >= 250:
                     filtered_mask[labels == lbl] = 255
 
-            ai_flags["ai_mode"] = "YOLOv8_SEG_SMOOTH"
+            ai_flags["ai_mode"] = "YOLOv8_SEG_ALIGNED"
             return filtered_mask, ai_flags
 
     return masked_edges, ai_flags
