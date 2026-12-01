@@ -16,13 +16,13 @@ REAR_WIDTH, REAR_HEIGHT   = 1280, 720
 TARGET_LIGHT = 115
 LIGHT_GAP    = 20
 MIN_EXPOSURE = 40
-MAX_EXPOSURE = 1200
+MAX_EXPOSURE = 1800 # prev 1200
 
 cap = None
 latest_frame = None
 frame_lock = threading.Lock()
 cam_ready = False
-exposure = 350
+exposure = 600 #prev 350
 
 
 def test():
